@@ -1,0 +1,8 @@
+numpy
+pandas
+scipy
+scikit-learn
+joblib
+openpyxl
+lxml
+flowkit
