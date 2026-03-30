@@ -154,13 +154,98 @@ def pick_training_batch(pdf_long: pd.DataFrame) -> str:
     )
 
 
+def _normalized_key(text: object) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(text or "").strip().lower())
+
+
+_CELLTYPE_KEY_TO_CANONICAL = {
+    "b": "B",
+    "bcell": "B",
+    "bcells": "B",
+    "basophil": "Basophils",
+    "basophils": "Basophils",
+    "cd4": "CD4",
+    "cd8": "CD8",
+    "classical": "Classical",
+    "classicalmonocyte": "Classical",
+    "classicalmonocytes": "Classical",
+    "eosinophil": "Eosinophils",
+    "eosinophils": "Eosinophils",
+    "neutrophil": "Neutrophils",
+    "neutrophils": "Neutrophils",
+    "nk": "NK",
+    "nkcell": "NK",
+    "nkt": "NKT",
+    "nktcell": "NKT",
+    "nonclassical": "NonClassical",
+    "nonclassicalmonocyte": "NonClassical",
+    "nonclassicalmonocytes": "NonClassical",
+    "pdc": "pDC",
+    "transitional": "Transitional",
+    "transitionalmonocyte": "Transitional",
+    "transitionalmonocytes": "Transitional",
+}
+
+
+def _canonicalize_celltype(celltype: object) -> str:
+    raw = str(celltype or "").strip()
+    if not raw:
+        return raw
+    key = _normalized_key(raw)
+    return _CELLTYPE_KEY_TO_CANONICAL.get(key, raw)
+
+
+def _canonicalize_marker(marker: object) -> str:
+    raw = str(marker or "").strip()
+    if not raw:
+        return raw
+    if raw.upper() == "FMO":
+        return "FMO"
+
+    m = re.search(r"(CD\d+[A-Za-z]*)", raw, flags=re.IGNORECASE)
+    if m:
+        token = m.group(1)
+        return "CD" + token[2:]
+
+    head = re.split(r"[\s_]+", raw, maxsplit=1)[0]
+    return head.strip() if head else raw
+
+
 def build_training_table(pdf_long: pd.DataFrame, benchmark_labels: pd.DataFrame, training_batch: str) -> pd.DataFrame:
     training = pdf_long.loc[(pdf_long["Batch"] == training_batch) & (pdf_long["Marker"] != "FMO")].copy()
     require_columns(training, ["CellType", "Marker", "Intensity", "Density"], "Training subset")
 
-    benchmark_reset = benchmark_labels.reset_index()
+    benchmark_reset = benchmark_labels.reset_index().copy()
     training = training.merge(benchmark_reset, on=["CellType", "Marker"], how="left")
+    direct_labeled = int(training["PatrickClass"].notna().sum())
 
+    # Fallback merge on canonicalized names if exact-name matching missed rows.
+    if int(training["PatrickClass"].isna().sum()) > 0:
+        benchmark_norm = benchmark_reset.copy()
+        benchmark_norm["_celltype_canon"] = benchmark_norm["CellType"].map(_canonicalize_celltype)
+        benchmark_norm["_marker_canon"] = benchmark_norm["Marker"].map(_canonicalize_marker)
+        benchmark_norm = benchmark_norm.drop_duplicates(["_celltype_canon", "_marker_canon"], keep="first")
+
+        training["_celltype_canon"] = training["CellType"].map(_canonicalize_celltype)
+        training["_marker_canon"] = training["Marker"].map(_canonicalize_marker)
+        training = training.merge(
+            benchmark_norm[["_celltype_canon", "_marker_canon", "PatrickClass", "PatrickDensity"]],
+            on=["_celltype_canon", "_marker_canon"],
+            how="left",
+            suffixes=("", "_norm"),
+        )
+        training["PatrickClass"] = training["PatrickClass"].combine_first(training["PatrickClass_norm"])
+        training["PatrickDensity"] = training["PatrickDensity"].combine_first(training["PatrickDensity_norm"])
+        training = training.drop(columns=["PatrickClass_norm", "PatrickDensity_norm"])
+
+        recovered = int(training["PatrickClass"].notna().sum()) - int(direct_labeled)
+        if recovered > 0:
+            print(
+                "Info: recovered "
+                f"{recovered} training rows by canonicalizing CellType/Marker names before label merge."
+            )
+
+    pre_drop = training.copy()
     missing = training.loc[training["PatrickClass"].isna(), ["CellType", "Marker"]].drop_duplicates()
     if not missing.empty:
         preview = missing.head(12).to_dict(orient="records")
@@ -171,7 +256,17 @@ def build_training_table(pdf_long: pd.DataFrame, benchmark_labels: pd.DataFrame,
         training = training.loc[~training["PatrickClass"].isna()].copy()
 
     if training.empty:
-        raise ValueError("Training table is empty after dropping unlabeled pairs.")
+        examples = (
+            pre_drop.loc[:, ["CellType", "Marker"]]
+            .drop_duplicates()
+            .head(12)
+            .to_dict(orient="records")
+        )
+        raise ValueError(
+            "Training table is empty after dropping unlabeled pairs. "
+            "No overlap was found between training (CellType, Marker) pairs and benchmark labels. "
+            f"Example training pairs: {examples}"
+        )
 
     # Preserve original model labeling behavior: NA -> -1, otherwise keep as string number.
     training["PatrickClassModel"] = training["PatrickClass"].astype(str).replace({"NA": "-1"})

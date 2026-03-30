@@ -292,10 +292,6 @@ def _discover_batch_key_path(samples_root: Path) -> Optional[Path]:
         samples_root / "batchCorrectionKey.csv",
         samples_root.parent / "batchCorrectionKey.xlsx",
         samples_root.parent / "batchCorrectionKey.csv",
-        Path.cwd() / "data" / "batchCorrectionKey.xlsx",
-        Path.cwd() / "data" / "batchCorrectionKey.csv",
-        Path.cwd() / "batchCorrectionKey.xlsx",
-        Path.cwd() / "batchCorrectionKey.csv",
     ]
     for p in candidates:
         if p.exists() and p.is_file():
@@ -434,7 +430,7 @@ def scan_samples_root(samples_root: str) -> Dict[str, List[SampleItem]]:
         raise FileNotFoundError(
             "No batchCorrectionKey file found for flat sample folder. "
             "Expected one of: batchCorrectionKey.xlsx / batchCorrectionKey.csv "
-            "in samples root, its parent, project root, or data/."
+            "in the selected samples root or its parent folder."
         )
 
     key_map = _load_batch_key_mapping(key_path)
@@ -783,6 +779,7 @@ class GateSampleMapperApp(ttk.Frame):
         self.sample_export: Dict[str, Dict[str, Any]] = {}
         self._remove_clone_default: bool = False
         self.classification_settings: Dict[str, Any] = self._default_classification_settings()
+        self.class_density_reference_path: str = ""
 
         self._build_ui()
         self._set_status("Ready.")
@@ -1156,7 +1153,8 @@ class GateSampleMapperApp(ttk.Frame):
         file_menu.add_command(label="Load Session...", command=self.load_session)
         file_menu.add_separator()
         file_menu.add_command(label="Export Gated FCS...", command=self.export_gated_fcs)
-        file_menu.add_command(label="Run End-to-End Pipeline...", command=self.run_end_to_end_pipeline)
+        file_menu.add_command(label="Run KDE Extraction From Existing Gated FCS...", command=self.run_kde_from_existing_gated_fcs)
+        file_menu.add_command(label="Classification Settings...", command=self.open_classification_settings)
         file_menu.add_command(label="Run Classification From Existing KDE...", command=self.run_classification_from_existing_kde)
         file_menu.add_separator()
         file_menu.add_command(label="Exit", command=self.master.quit)
@@ -1197,44 +1195,70 @@ class GateSampleMapperApp(ttk.Frame):
         frm = ttk.Frame(parent)
         frm.pack(fill="both", expand=True, padx=10, pady=10)
 
+        # Emphasize the primary step buttons.
+        primary_btn_style: Optional[str] = None
+        try:
+            bold_font = tkfont.nametofont("TkDefaultFont").copy()
+            bold_font.configure(weight="bold")
+            self._primary_step_button_font = bold_font
+            style = ttk.Style(frm)
+            style.configure("PrimaryStep.TButton", font=self._primary_step_button_font, padding=(6, 5))
+            primary_btn_style = "PrimaryStep.TButton"
+        except Exception:
+            primary_btn_style = None
+
+        primary_btn_kwargs = {"style": primary_btn_style} if primary_btn_style else {}
+
         # load buttons
-        btn_parse_wtml = ttk.Button(frm, text="Parse WTML -> Gates CSV...", command=self.parse_wtml_to_gates_csv_action)
+        btn_parse_wtml = ttk.Button(
+            frm,
+            text="Parse WTML -> Gates CSV...",
+            command=self.parse_wtml_to_gates_csv_action,
+            **primary_btn_kwargs,
+        )
         btn_load_gates = ttk.Button(frm, text="Load Gates CSV...", command=self.load_gates_csv)
         btn_load_samples = ttk.Button(frm, text="Load Samples Folder...", command=self.load_samples_folder)
-        btn_parse_wtml.pack(fill="x", pady=(0, 6))
-        btn_load_gates.pack(fill="x", pady=(0, 6))
-        btn_load_samples.pack(fill="x", pady=(0, 12))
-
-        # selections info
-        self.lbl_gates_loaded = ttk.Label(frm, text="Gates: (not loaded)")
-        self.lbl_samples_loaded = ttk.Label(frm, text="Samples: (not loaded)")
-        self.lbl_gates_loaded.pack(fill="x", pady=(0, 2))
-        self.lbl_samples_loaded.pack(fill="x", pady=(0, 12))
+        btn_parse_wtml.pack(fill="x", pady=(0, 10))
+        ttk.Separator(frm, orient="horizontal").pack(fill="x", pady=(8, 16))
+        btn_load_gates.pack(fill="x", pady=(0, 10))
+        btn_load_samples.pack(fill="x", pady=(0, 20))
 
         # mapping actions
+        btn_toggle_exportable = ttk.Button(frm, text="Toggle exportable (checked gates)", command=self.toggle_exportable_for_checked_gates)
         btn_assign = ttk.Button(frm, text="Assign ▶", command=self.assign_selected)
         btn_unassign = ttk.Button(frm, text="Unassign ◀", command=self.unassign_selected)
         btn_clear = ttk.Button(frm, text="Clear assignments", command=self.clear_assignments)
+        btn_toggle_exportable.pack(fill="x", pady=(0, 8))
         btn_assign.pack(fill="x", pady=(0, 6))
         btn_unassign.pack(fill="x", pady=(0, 6))
-        btn_clear.pack(fill="x", pady=(0, 12))
+        btn_clear.pack(fill="x", pady=(0, 6))
 
         # export actions
-        btn_export_fcs = ttk.Button(frm, text="Export Gated FCS...", command=self.export_gated_fcs)
+        btn_export_fcs = ttk.Button(
+            frm,
+            text="Export Gated FCS...",
+            command=self.export_gated_fcs,
+            **primary_btn_kwargs,
+        )
         btn_export_fcs.pack(fill="x", pady=(0, 12))
-        btn_run_pipeline = ttk.Button(frm, text="Run End-to-End Pipeline...", command=self.run_end_to_end_pipeline)
-        btn_run_pipeline.pack(fill="x", pady=(0, 12))
+        ttk.Separator(frm, orient="horizontal").pack(fill="x", pady=(8, 20))
+        btn_run_kde_only = ttk.Button(
+            frm,
+            text="Run KDE Extraction From Existing Gated FCS...",
+            command=self.run_kde_from_existing_gated_fcs,
+            **primary_btn_kwargs,
+        )
+        btn_run_kde_only.pack(fill="x", pady=(0, 12))
+        ttk.Separator(frm, orient="horizontal").pack(fill="x", pady=(8, 20))
+        btn_cls_settings = ttk.Button(frm, text="Classification Settings...", command=self.open_classification_settings)
+        btn_cls_settings.pack(fill="x", pady=(0, 8))
         btn_run_cls_only = ttk.Button(
             frm,
             text="Run Classification From Existing KDE...",
             command=self.run_classification_from_existing_kde,
+            **primary_btn_kwargs,
         )
-        btn_run_cls_only.pack(fill="x", pady=(0, 12))
-        btn_cls_settings = ttk.Button(frm, text="Classification Settings...", command=self.open_classification_settings)
-        btn_cls_settings.pack(fill="x", pady=(0, 12))
-
-        btn_toggle_exportable = ttk.Button(frm, text="Toggle exportable (checked gates)", command=self.toggle_exportable_for_checked_gates)
-        btn_toggle_exportable.pack(fill="x", pady=(0, 6))
+        btn_run_cls_only.pack(fill="x", pady=(0, 16))
         ttk.Label(frm, text="Export names are editable in the export popup.").pack(fill="x", pady=(0, 12))
 
         # session actions
@@ -1303,7 +1327,6 @@ class GateSampleMapperApp(ttk.Frame):
             Path.cwd() / "output" / "export_gates.csv",
             Path.cwd() / "export_gates.csv",
             Path.cwd() / "data" / "export_gates.csv",
-            Path("/mnt/data/export_gates.csv"),
         ):
             if cand and cand.exists():
                 initial = str(cand.parent)
@@ -1348,11 +1371,15 @@ class GateSampleMapperApp(ttk.Frame):
 
         try:
             summary = parse_wtml_to_gates_csv(wtml_path, out_csv)
-            self._load_gates_from_path(out_csv)
-            self._set_status(f"Parsed WTML and loaded gates: {out_csv}")
+            self._set_status(f"Parsed WTML to gates CSV: {out_csv} (not loaded)")
             messagebox.showinfo(
                 "WTML Parsed",
-                f"Parsed WTML successfully.\n\nNodes: {summary['n_nodes']}\nRoot z:Id: {summary['root_zid']}\nCSV: {summary['out_csv']}\nJSON: {summary.get('out_json','')}",
+                "Parsed WTML successfully.\n\n"
+                f"Nodes: {summary['n_nodes']}\n"
+                f"Root z:Id: {summary['root_zid']}\n"
+                f"CSV: {summary['out_csv']}\n"
+                f"JSON: {summary.get('out_json','')}\n\n"
+                "Next step: click 'Load Gates CSV...' to load gates into the left panel.",
             )
         except Exception as e:
             messagebox.showerror("WTML parse failed", str(e))
@@ -1391,7 +1418,7 @@ class GateSampleMapperApp(ttk.Frame):
             self.assignments = cleaned
 
         self._populate_gate_tree(root_zids)
-        self.lbl_gates_loaded.config(text=f"Gates: {len(gates)} (roots: {len(root_zids)})")
+        self._set_status(f"Loaded gates: {len(gates)} (roots: {len(root_zids)})")
 
         # refresh assignment view (gate display uses gate metadata)
         self.refresh_assignment_view()
@@ -1473,7 +1500,7 @@ class GateSampleMapperApp(ttk.Frame):
             self.sample_export[sp] = meta
 
         self._populate_sample_tree()
-        self.lbl_samples_loaded.config(text=f"Samples: {total} (batches: {len(batches)})")
+        self._set_status(f"Loaded samples: {total} (batches: {len(batches)})")
 
         if "(unmapped)" in batches:
             messagebox.showwarning(
@@ -1920,6 +1947,7 @@ class GateSampleMapperApp(ttk.Frame):
             "sample_export": self.sample_export,
             "remove_clone_default": bool(self._remove_clone_default),
             "classification_settings": self.classification_settings,
+            "class_density_reference_path": self.class_density_reference_path,
             "samples": sample_meta,
             "assignments": { sp: sorted(list(gset)) for sp, gset in self.assignments.items() },
         }
@@ -2075,6 +2103,43 @@ class GateSampleMapperApp(ttk.Frame):
         self.wtml_path = picked
         return picked
 
+    def _prompt_class_density_reference_file(self) -> str:
+        """
+        Always prompt for the class/density reference workbook used by
+        HDFtoClassification (e.g., CD1-10.xlsx).
+        Remembers the last successful selection for convenience.
+        """
+        preferred: Optional[Path] = None
+        if self.class_density_reference_path:
+            p = Path(self.class_density_reference_path)
+            if p.exists():
+                preferred = p
+
+        if preferred is None:
+            default_p = Path.cwd() / "data" / "CD1-10.xlsx"
+            if default_p.exists():
+                preferred = default_p
+
+        initialdir = str((preferred.parent if preferred else (Path.cwd() / "data")).resolve())
+        initialfile = preferred.name if preferred else "CD1-10.xlsx"
+
+        picked = filedialog.askopenfilename(
+            title="Select Class/Density Reference XLSX",
+            filetypes=[("Excel files", "*.xlsx *.xls"), ("All files", "*.*")],
+            initialdir=initialdir,
+            initialfile=initialfile,
+        )
+        if not picked:
+            return ""
+
+        picked_path = Path(picked)
+        if not picked_path.exists():
+            messagebox.showerror("Reference file not found", f"Selected file does not exist:\n{picked_path}")
+            return ""
+
+        self.class_density_reference_path = str(picked_path)
+        return self.class_density_reference_path
+
     def _run_cli_step(self, cmd: List[str], step_name: str) -> str:
         self._set_status(step_name)
         self.master.update_idletasks()
@@ -2194,6 +2259,11 @@ class GateSampleMapperApp(ttk.Frame):
 
         tmp_mapping = None
         try:
+            outdir_path = Path(outdir)
+            manifest_path = outdir_path / "gated_export_manifest.csv"
+            gated_batch_key_path = outdir_path / "batchCorrectionKey.csv"
+            gated_meta_path = outdir_path / "splitFCS_sampleMeta.csv"
+
             with tempfile.NamedTemporaryFile(prefix="gate_map_", suffix=".csv", delete=False) as tf:
                 tmp_mapping = tf.name
             self._write_mapping_csv(tmp_mapping)
@@ -2207,15 +2277,29 @@ class GateSampleMapperApp(ttk.Frame):
                 str(tmp_mapping),
                 "--outdir",
                 str(outdir),
+                "--manifest-csv",
+                str(manifest_path),
             ]
             if overwrite:
                 cmd.append("--overwrite")
 
             out_msg = self._run_cli_step(cmd, "Exporting gated FCS files...")
+            n_key = self._write_split_batch_key_from_manifest(str(manifest_path), str(gated_batch_key_path))
+            n_meta = self._write_split_sample_meta_from_manifest(str(manifest_path), str(gated_meta_path))
+            if n_key <= 0:
+                raise RuntimeError(
+                    "Export completed, but failed to generate batchCorrectionKey.csv from manifest. "
+                    "Please check exporter manifest contents."
+                )
             tail = "\n".join(out_msg.splitlines()[-12:]) if out_msg else ""
             messagebox.showinfo(
                 "Export completed",
-                f"Gated FCS export completed.\n\nOutput folder:\n{outdir}\n\n{tail}",
+                "Gated FCS export completed.\n\n"
+                f"Output folder:\n{outdir}\n\n"
+                f"Manifest:\n{manifest_path}\n\n"
+                f"Batch key (for KDE extraction):\n{gated_batch_key_path}  (rows: {n_key})\n\n"
+                f"Sample metadata:\n{gated_meta_path}  (rows: {n_meta})\n\n"
+                f"{tail}",
             )
             self._set_status(f"Exported gated FCS files to: {outdir}")
         except Exception as e:
@@ -2225,6 +2309,165 @@ class GateSampleMapperApp(ttk.Frame):
             if tmp_mapping:
                 try:
                     Path(tmp_mapping).unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+    def run_kde_from_existing_gated_fcs(self) -> None:
+        """
+        KDE-only workflow for rapid iteration:
+          - Reuse existing gated FCS files
+          - Run fcsToPDF.py
+          - Write pdfDf_fmo.pkl directly into the selected output folder
+        """
+        fcs_to_pdf = Path(__file__).with_name("fcsToPDF.py")
+        if not fcs_to_pdf.exists():
+            messagebox.showerror("Missing script", f"fcsToPDF script not found:\n{fcs_to_pdf}")
+            return
+
+        initial_fcs_root = str(Path.cwd() / "output")
+        picked_fcs_root = filedialog.askdirectory(
+            title="Select Existing Gated FCS Folder",
+            initialdir=initial_fcs_root,
+        )
+        if not picked_fcs_root:
+            return
+
+        fcs_root = Path(picked_fcs_root)
+        if not fcs_root.exists():
+            messagebox.showerror("Invalid folder", f"Selected folder does not exist:\n{fcs_root}")
+            return
+        if not any(True for _ in fcs_root.rglob("*.fcs")):
+            messagebox.showerror("No FCS files", f"No .fcs files were found under:\n{fcs_root}")
+            return
+
+        initial_out = str(Path.cwd() / "output")
+        out_root = filedialog.askdirectory(
+            title="Select Output Folder For KDE Extraction Run",
+            initialdir=initial_out,
+        )
+        if not out_root:
+            return
+
+        out_root_path = Path(out_root)
+        out_root_path.mkdir(parents=True, exist_ok=True)
+        pdf_pkl = out_root_path / "pdfDf_fmo.pkl"
+        if pdf_pkl.exists():
+            overwrite_pdf = messagebox.askyesno(
+                "Overwrite existing KDE file?",
+                f"{pdf_pkl}\nalready exists.\n\nDo you want to overwrite it?",
+            )
+            if not overwrite_pdf:
+                self._set_status("KDE extraction cancelled.")
+                return
+
+        manifest_path: Optional[Path] = None
+        for cand in (
+            fcs_root / "gated_export_manifest.csv",
+            fcs_root.parent / "gated_export_manifest.csv",
+        ):
+            if cand.exists():
+                manifest_path = cand
+                break
+
+        batch_key_path: Optional[Path] = None
+        sample_meta_path: Optional[Path] = None
+        temp_paths: List[Path] = []
+
+        try:
+            # Prefer keys generated directly into the gated-FCS folder at export time.
+            if batch_key_path is None:
+                for cand in (
+                    fcs_root / "batchCorrectionKey.csv",
+                    fcs_root / "batchCorrectionKey.xlsx",
+                    fcs_root / "splitFCS_batchCorrectionKey.csv",
+                    fcs_root.parent / "splitFCS_batchCorrectionKey.csv",
+                    fcs_root.parent / "batchCorrectionKey.csv",
+                    fcs_root.parent / "batchCorrectionKey.xlsx",
+                ):
+                    if cand.exists():
+                        batch_key_path = cand
+                        break
+
+            if sample_meta_path is None:
+                for cand in (
+                    fcs_root / "splitFCS_sampleMeta.csv",
+                    fcs_root.parent / "splitFCS_sampleMeta.csv",
+                ):
+                    if cand.exists():
+                        sample_meta_path = cand
+                        break
+
+            # If no key found, derive one from manifest when available.
+            if batch_key_path is None and manifest_path is not None:
+                with tempfile.NamedTemporaryFile(prefix="splitFCS_batchCorrectionKey_", suffix=".csv", delete=False) as tf_key:
+                    split_batch_key = Path(tf_key.name)
+                with tempfile.NamedTemporaryFile(prefix="splitFCS_sampleMeta_", suffix=".csv", delete=False) as tf_meta:
+                    split_meta_csv = Path(tf_meta.name)
+                temp_paths.extend([split_batch_key, split_meta_csv])
+
+                n_key = self._write_split_batch_key_from_manifest(str(manifest_path), str(split_batch_key))
+                n_meta = self._write_split_sample_meta_from_manifest(str(manifest_path), str(split_meta_csv))
+                if n_key > 0:
+                    batch_key_path = split_batch_key
+                if n_meta > 0 and sample_meta_path is None:
+                    sample_meta_path = split_meta_csv
+
+            if batch_key_path is None:
+                picked_key = filedialog.askopenfilename(
+                    title="Select Batch Key (batchCorrectionKey.csv/.xlsx)",
+                    filetypes=[
+                        ("CSV files", "*.csv"),
+                        ("Excel files", "*.xlsx *.xls"),
+                        ("All files", "*.*"),
+                    ],
+                    initialdir=str(fcs_root),
+                )
+                if not picked_key:
+                    self._set_status("KDE extraction cancelled.")
+                    return
+                batch_key_path = Path(picked_key)
+
+            cmd = [
+                sys.executable,
+                str(fcs_to_pdf),
+                "--fcs-root",
+                str(fcs_root),
+                "--batch-key",
+                str(batch_key_path),
+                "--transform-mode",
+                "flowkit_biex",
+                "--out-pkl",
+                str(pdf_pkl),
+            ]
+            if sample_meta_path is not None and sample_meta_path.exists():
+                cmd.extend(["--sample-meta-csv", str(sample_meta_path)])
+
+            out = self._run_cli_step(cmd, "Running KDE extraction from existing gated FCS...")
+            tail = "\n".join(out.splitlines()[-12:]) if out else ""
+            self._set_status(f"KDE extraction finished: {pdf_pkl}")
+            messagebox.showinfo(
+                "KDE extraction completed",
+                "KDE extraction run completed successfully.\n\n"
+                f"Gated FCS folder:\n{fcs_root}\n\n"
+                f"Output folder:\n{out_root_path}\n\n"
+                f"KDE pickle:\n{pdf_pkl}\n\n"
+                f"Batch key used:\n{batch_key_path}\n\n"
+                f"Sample metadata used:\n{sample_meta_path if sample_meta_path is not None else '(none)'}\n\n"
+                + tail,
+            )
+        except Exception as e:
+            msg = str(e)
+            if "missing batch mapping" in msg:
+                msg += (
+                    "\n\nHint: provide a batchCorrectionKey file that includes all exported FCS filenames, "
+                    "or place a gated_export_manifest.csv next to the selected gated FCS folder."
+                )
+            messagebox.showerror("KDE extraction failed", msg)
+            self._set_status("KDE extraction failed.")
+        finally:
+            for p in temp_paths:
+                try:
+                    p.unlink(missing_ok=True)
                 except Exception:
                     pass
 
@@ -2282,16 +2525,11 @@ class GateSampleMapperApp(ttk.Frame):
             "If output files already exist, do you want to overwrite them?",
         )
 
-        benchmark_xlsx = Path.cwd() / "data" / "CD1-10.xlsx"
-        if not benchmark_xlsx.exists():
-            picked_benchmark = filedialog.askopenfilename(
-                title="Select Benchmark XLSX (CD1-10.xlsx)",
-                filetypes=[("Excel files", "*.xlsx"), ("All files", "*.*")],
-                initialdir=str(Path.cwd() / "data"),
-            )
-            if not picked_benchmark:
-                return
-            benchmark_xlsx = Path(picked_benchmark)
+        picked_benchmark = self._prompt_class_density_reference_file()
+        if not picked_benchmark:
+            self._set_status("End-to-end pipeline cancelled.")
+            return
+        benchmark_xlsx = Path(picked_benchmark)
 
         run_dir.mkdir(parents=True, exist_ok=True)
         step_outputs: List[str] = []
@@ -2375,6 +2613,12 @@ class GateSampleMapperApp(ttk.Frame):
                     "\n\nHint: HDFtoClassification requires a training batch named "
                     "'CD1-10' or 'CD1-CD10'. Include at least one of those batches in the exported split files."
                 )
+            if "Training table is empty after dropping unlabeled pairs" in msg:
+                msg += (
+                    "\n\nHint: the KDE CellType/Marker names did not match training labels in CD1-10.xlsx. "
+                    "Use canonical names (e.g., Classical / NonClassical / Transitional, CD1a..CD10) "
+                    "or marker names without clone/suffix text."
+                )
             messagebox.showerror("Pipeline failed", msg)
             self._set_status("End-to-end pipeline failed.")
 
@@ -2390,7 +2634,10 @@ class GateSampleMapperApp(ttk.Frame):
             messagebox.showerror("Missing script", f"Classification script not found:\n{hdf_cls}")
             return
 
-        initial_pdf_dir = str(Path.cwd() / "data")
+        initial_pdf_dir_path = Path.cwd() / "output"
+        if not initial_pdf_dir_path.exists():
+            initial_pdf_dir_path = Path.cwd()
+        initial_pdf_dir = str(initial_pdf_dir_path)
         picked_pdf = filedialog.askopenfilename(
             title="Select Existing KDE Pickle (pdfDf_fmo*.pkl)",
             filetypes=[("Pickle files", "*.pkl"), ("All files", "*.*")],
@@ -2399,16 +2646,11 @@ class GateSampleMapperApp(ttk.Frame):
         if not picked_pdf:
             return
 
-        benchmark_xlsx = Path.cwd() / "data" / "CD1-10.xlsx"
-        if not benchmark_xlsx.exists():
-            picked_benchmark = filedialog.askopenfilename(
-                title="Select Benchmark XLSX (CD1-10.xlsx)",
-                filetypes=[("Excel files", "*.xlsx"), ("All files", "*.*")],
-                initialdir=str(Path.cwd() / "data"),
-            )
-            if not picked_benchmark:
-                return
-            benchmark_xlsx = Path(picked_benchmark)
+        picked_benchmark = self._prompt_class_density_reference_file()
+        if not picked_benchmark:
+            self._set_status("Classification-only run cancelled.")
+            return
+        benchmark_xlsx = Path(picked_benchmark)
 
         initial_out = str(Path.cwd() / "output")
         out_root = filedialog.askdirectory(
@@ -2458,6 +2700,12 @@ class GateSampleMapperApp(ttk.Frame):
                     "\n\nHint: HDFtoClassification requires a training batch named "
                     "'CD1-10' or 'CD1-CD10' in the selected KDE pickle."
                 )
+            if "Training table is empty after dropping unlabeled pairs" in msg:
+                msg += (
+                    "\n\nHint: the KDE CellType/Marker names did not match training labels in CD1-10.xlsx. "
+                    "Use canonical names (e.g., Classical / NonClassical / Transitional, CD1a..CD10) "
+                    "or marker names without clone/suffix text."
+                )
             messagebox.showerror("Classification failed", msg)
             self._set_status("Classification-only run failed.")
 
@@ -2499,6 +2747,7 @@ class GateSampleMapperApp(ttk.Frame):
             "sample_export": self.sample_export,
             "remove_clone_default": bool(self._remove_clone_default),
             "classification_settings": self.classification_settings,
+            "class_density_reference_path": self.class_density_reference_path,
         }
         return session
 
@@ -2591,6 +2840,9 @@ class GateSampleMapperApp(ttk.Frame):
         self._merge_gate_export_settings(data.get("gate_export"))
         self._merge_sample_export_settings(data.get("sample_export"))
         self._merge_classification_settings(data.get("classification_settings"))
+        ref_path = str(data.get("class_density_reference_path") or "").strip()
+        if ref_path:
+            self.class_density_reference_path = ref_path
 
         # Restore assignments
         self.assignments.clear()
