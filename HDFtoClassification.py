@@ -370,6 +370,43 @@ def train_model(
     }
 
 
+def load_model_artifact(path: Path) -> Dict[str, object]:
+    """
+    Load a previously saved classifier artifact and return a model dict
+    compatible with predict_classes().
+    """
+    obj = joblib.load(path)
+    if not isinstance(obj, dict):
+        raise ValueError(
+            f"Model artifact must be a dict with keys "
+            f"'pipeline', 'label_encoder', and 'feature_columns': {path}"
+        )
+
+    required = ["pipeline", "label_encoder", "feature_columns"]
+    missing = [k for k in required if k not in obj]
+    if missing:
+        raise ValueError(f"Model artifact missing required keys {missing}: {path}")
+
+    pipe = obj["pipeline"]
+    le = obj["label_encoder"]
+    feature_cols = obj["feature_columns"]
+
+    if not isinstance(pipe, Pipeline):
+        raise ValueError(f"Artifact 'pipeline' is not an sklearn Pipeline: {path}")
+    if not isinstance(le, LabelEncoder):
+        raise ValueError(f"Artifact 'label_encoder' is not a LabelEncoder: {path}")
+    if not isinstance(feature_cols, (list, tuple)) or not feature_cols:
+        raise ValueError(f"Artifact 'feature_columns' must be a non-empty list: {path}")
+
+    return {
+        "pipeline": pipe,
+        "label_encoder": le,
+        "feature_columns": [str(x) for x in feature_cols],
+        "metrics": obj.get("metrics", {}),
+        "settings": obj.get("settings", {}),
+    }
+
+
 def predict_classes(all_features: pd.DataFrame, model: Dict[str, object]) -> pd.DataFrame:
     pipe: Pipeline = model["pipeline"]  # type: ignore[assignment]
     le: LabelEncoder = model["label_encoder"]  # type: ignore[assignment]
@@ -456,10 +493,23 @@ def build_export_table(post_df: pd.DataFrame) -> pd.DataFrame:
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Run class+density inference from combined 1D distributions.")
     ap.add_argument("--pdf-pkl", default="data/pdfDf_fmo.pkl", help="Path to pdfDf_fmo.pkl")
-    ap.add_argument("--benchmark-xlsx", default="data/CD1-10.xlsx", help="Path to CD1-10.xlsx")
+    ap.add_argument(
+        "--benchmark-xlsx",
+        default="data/CD1-10.xlsx",
+        help="Path to CD1-10.xlsx (used when training a new model).",
+    )
+    ap.add_argument(
+        "--load-model-artifact",
+        default="",
+        help="Optional path to an existing classifier .joblib. When provided, training is skipped.",
+    )
     ap.add_argument("--out-csv", default="output/cellTypeSpecificClassDensities_final.csv", help="Output CSV path")
     ap.add_argument("--training-csv", default="output/patrickTrainingData.csv", help="Optional dump of training table")
-    ap.add_argument("--model-artifact", default="output/hdf_classifier.joblib", help="Path to save fitted model artifact")
+    ap.add_argument(
+        "--model-artifact",
+        default="output/hdf_classifier.joblib",
+        help="Path to save fitted model artifact (or a copy of the loaded artifact in inference-only mode).",
+    )
     ap.add_argument("--k-folds", type=int, default=K_FOLDS, help="Cross-validation folds for training metrics.")
     ap.add_argument(
         "--left-tail-ratio-2sd-threshold",
@@ -503,14 +553,17 @@ def main() -> None:
 
     pdf_path = Path(args.pdf_pkl)
     benchmark_path = Path(args.benchmark_xlsx)
+    load_model_artifact_path = Path(str(args.load_model_artifact).strip()) if str(args.load_model_artifact).strip() else None
     out_csv_path = Path(args.out_csv)
     training_csv_path = Path(args.training_csv)
     model_artifact_path = Path(args.model_artifact)
 
     if not pdf_path.exists():
         raise FileNotFoundError(f"Distribution pickle not found: {pdf_path}")
-    if not benchmark_path.exists():
+    if load_model_artifact_path is None and not benchmark_path.exists():
         raise FileNotFoundError(f"Benchmark XLSX not found: {benchmark_path}")
+    if load_model_artifact_path is not None and not load_model_artifact_path.exists():
+        raise FileNotFoundError(f"Model artifact not found: {load_model_artifact_path}")
 
     out_csv_path.parent.mkdir(parents=True, exist_ok=True)
     training_csv_path.parent.mkdir(parents=True, exist_ok=True)
@@ -520,50 +573,78 @@ def main() -> None:
     pdf_long = pdf_df.reset_index()
     require_columns(pdf_long, ["Batch", "CellType", "Marker", "Intensity", "Density"], "pdfDf_fmo.pkl table")
 
-    benchmark_labels = load_benchmark_labels(benchmark_path)
-    training_batch = pick_training_batch(pdf_long)
-    print(f"Using training batch: {training_batch}")
-    training_table = build_training_table(pdf_long, benchmark_labels, training_batch)
-    training_table.to_csv(training_csv_path, index=False)
+    trained_new_model = False
+    if load_model_artifact_path is not None:
+        print(f"Using pre-trained model artifact: {load_model_artifact_path}")
+        model = load_model_artifact(load_model_artifact_path)
+        print("Classes loaded:", list(model["label_encoder"].classes_))
 
-    training_features = build_training_features(training_table)
-    model = train_model(
-        training_features,
-        k_folds=k_folds,
-        logreg_max_iter=logreg_max_iter,
-        logreg_solver=str(args.logreg_solver),
-        exclude_nonclassical_cd9=not bool(args.include_nonclassical_cd9),
-    )
-
-    print(
-        f"{k_folds}-fold cross-validated accuracy: {model['overall_acc']:.2%} "
-        f"(mean +/- std = {model['fold_scores'].mean():.2%} +/- {model['fold_scores'].std():.2%})"
-    )
-    print("Classes learned:", list(model["label_encoder"].classes_))
-
-    joblib.dump(
-        {
-            "pipeline": model["pipeline"],
-            "label_encoder": model["label_encoder"],
-            "feature_columns": model["feature_columns"],
-            "metrics": {
-                "overall_acc": float(model["overall_acc"]),
-                "fold_scores": np.asarray(model["fold_scores"], dtype=float),
-                "confusion_matrix": np.asarray(model["confusion_matrix"], dtype=int),
-                "classification_report": model["classification_report"],
+        # Keep output contract stable by writing the model artifact path for this run.
+        # In inference-only mode this is a copy of the loaded model plus run settings.
+        joblib.dump(
+            {
+                "pipeline": model["pipeline"],
+                "label_encoder": model["label_encoder"],
+                "feature_columns": model["feature_columns"],
+                "metrics": model.get("metrics", {}),
+                "settings": {
+                    **(model.get("settings", {}) if isinstance(model.get("settings", {}), dict) else {}),
+                    "left_tail_ratio_2sd_threshold": float(args.left_tail_ratio_2sd_threshold),
+                    "q95_low_threshold": q95_low_threshold,
+                    "q95_int_threshold": q95_int_threshold,
+                    "inference_only": True,
+                    "loaded_model_artifact": str(load_model_artifact_path),
+                },
             },
-            "settings": {
-                "k_folds": k_folds,
-                "left_tail_ratio_2sd_threshold": float(args.left_tail_ratio_2sd_threshold),
-                "q95_low_threshold": q95_low_threshold,
-                "q95_int_threshold": q95_int_threshold,
-                "logreg_max_iter": logreg_max_iter,
-                "logreg_solver": str(args.logreg_solver),
-                "include_nonclassical_cd9": bool(args.include_nonclassical_cd9),
+            model_artifact_path,
+        )
+    else:
+        benchmark_labels = load_benchmark_labels(benchmark_path)
+        training_batch = pick_training_batch(pdf_long)
+        print(f"Using training batch: {training_batch}")
+        training_table = build_training_table(pdf_long, benchmark_labels, training_batch)
+        training_table.to_csv(training_csv_path, index=False)
+
+        training_features = build_training_features(training_table)
+        model = train_model(
+            training_features,
+            k_folds=k_folds,
+            logreg_max_iter=logreg_max_iter,
+            logreg_solver=str(args.logreg_solver),
+            exclude_nonclassical_cd9=not bool(args.include_nonclassical_cd9),
+        )
+        trained_new_model = True
+
+        print(
+            f"{k_folds}-fold cross-validated accuracy: {model['overall_acc']:.2%} "
+            f"(mean +/- std = {model['fold_scores'].mean():.2%} +/- {model['fold_scores'].std():.2%})"
+        )
+        print("Classes learned:", list(model["label_encoder"].classes_))
+
+        joblib.dump(
+            {
+                "pipeline": model["pipeline"],
+                "label_encoder": model["label_encoder"],
+                "feature_columns": model["feature_columns"],
+                "metrics": {
+                    "overall_acc": float(model["overall_acc"]),
+                    "fold_scores": np.asarray(model["fold_scores"], dtype=float),
+                    "confusion_matrix": np.asarray(model["confusion_matrix"], dtype=int),
+                    "classification_report": model["classification_report"],
+                },
+                "settings": {
+                    "k_folds": k_folds,
+                    "left_tail_ratio_2sd_threshold": float(args.left_tail_ratio_2sd_threshold),
+                    "q95_low_threshold": q95_low_threshold,
+                    "q95_int_threshold": q95_int_threshold,
+                    "logreg_max_iter": logreg_max_iter,
+                    "logreg_solver": str(args.logreg_solver),
+                    "include_nonclassical_cd9": bool(args.include_nonclassical_cd9),
+                    "inference_only": False,
+                },
             },
-        },
-        model_artifact_path,
-    )
+            model_artifact_path,
+        )
 
     all_features = build_all_features(pdf_long)
     predicted = predict_classes(all_features, model)
@@ -577,7 +658,10 @@ def main() -> None:
     export_df.to_csv(out_csv_path, index=False)
 
     print(f"Wrote final CSV: {out_csv_path}")
-    print(f"Wrote training dump: {training_csv_path}")
+    if trained_new_model:
+        print(f"Wrote training dump: {training_csv_path}")
+    else:
+        print("Skipped training dump: inference-only mode using pre-trained model.")
     print(f"Wrote model artifact: {model_artifact_path}")
     print(f"Rows in final CSV: {len(export_df)}")
 

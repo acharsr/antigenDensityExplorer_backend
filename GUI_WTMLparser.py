@@ -780,6 +780,7 @@ class GateSampleMapperApp(ttk.Frame):
         self._remove_clone_default: bool = False
         self.classification_settings: Dict[str, Any] = self._default_classification_settings()
         self.class_density_reference_path: str = ""
+        self.pretrained_classifier_path: str = ""
 
         self._build_ui()
         self._set_status("Ready.")
@@ -2140,6 +2141,42 @@ class GateSampleMapperApp(ttk.Frame):
         self.class_density_reference_path = str(picked_path)
         return self.class_density_reference_path
 
+    def _prompt_pretrained_classifier_file(self) -> str:
+        """
+        Prompt for an existing .joblib classifier artifact to run inference-only
+        classification without retraining.
+        """
+        preferred: Optional[Path] = None
+        if self.pretrained_classifier_path:
+            p = Path(self.pretrained_classifier_path)
+            if p.exists():
+                preferred = p
+
+        if preferred is None:
+            default_p = Path.cwd() / "output" / "hdf_classifier.joblib"
+            if default_p.exists():
+                preferred = default_p
+
+        initialdir = str((preferred.parent if preferred else (Path.cwd() / "output")).resolve())
+        initialfile = preferred.name if preferred else "hdf_classifier.joblib"
+
+        picked = filedialog.askopenfilename(
+            title="Select Existing Classifier Artifact (.joblib)",
+            filetypes=[("Joblib files", "*.joblib"), ("All files", "*.*")],
+            initialdir=initialdir,
+            initialfile=initialfile,
+        )
+        if not picked:
+            return ""
+
+        picked_path = Path(picked)
+        if not picked_path.exists():
+            messagebox.showerror("Classifier file not found", f"Selected file does not exist:\n{picked_path}")
+            return ""
+
+        self.pretrained_classifier_path = str(picked_path)
+        return self.pretrained_classifier_path
+
     def _run_cli_step(self, cmd: List[str], step_name: str) -> str:
         self._set_status(step_name)
         self.master.update_idletasks()
@@ -2646,11 +2683,30 @@ class GateSampleMapperApp(ttk.Frame):
         if not picked_pdf:
             return
 
-        picked_benchmark = self._prompt_class_density_reference_file()
-        if not picked_benchmark:
+        use_existing_model = messagebox.askyesnocancel(
+            "Classifier Source",
+            "Do you want to use an existing trained classifier artifact (.joblib)?\n\n"
+            "Yes: Load an existing model and skip CD1-10 retraining.\n"
+            "No: Train a new model using the class/density reference workbook.",
+        )
+        if use_existing_model is None:
             self._set_status("Classification-only run cancelled.")
             return
-        benchmark_xlsx = Path(picked_benchmark)
+
+        benchmark_xlsx: Optional[Path] = None
+        loaded_model_artifact: Optional[Path] = None
+        if use_existing_model:
+            picked_model = self._prompt_pretrained_classifier_file()
+            if not picked_model:
+                self._set_status("Classification-only run cancelled.")
+                return
+            loaded_model_artifact = Path(picked_model)
+        else:
+            picked_benchmark = self._prompt_class_density_reference_file()
+            if not picked_benchmark:
+                self._set_status("Classification-only run cancelled.")
+                return
+            benchmark_xlsx = Path(picked_benchmark)
 
         initial_out = str(Path.cwd() / "output")
         out_root = filedialog.askdirectory(
@@ -2672,8 +2728,6 @@ class GateSampleMapperApp(ttk.Frame):
                 str(hdf_cls),
                 "--pdf-pkl",
                 str(picked_pdf),
-                "--benchmark-xlsx",
-                str(benchmark_xlsx),
                 "--out-csv",
                 str(final_csv),
                 "--training-csv",
@@ -2681,6 +2735,10 @@ class GateSampleMapperApp(ttk.Frame):
                 "--model-artifact",
                 str(model_artifact),
             ]
+            if loaded_model_artifact is not None:
+                cmd.extend(["--load-model-artifact", str(loaded_model_artifact)])
+            else:
+                cmd.extend(["--benchmark-xlsx", str(benchmark_xlsx)])
             cmd.extend(self._classification_cli_args())
             out = self._run_cli_step(cmd, "Running HDF classification from existing KDE...")
             tail = "\n".join(out.splitlines()[-12:]) if out else ""
@@ -2689,18 +2747,19 @@ class GateSampleMapperApp(ttk.Frame):
                 "Classification completed",
                 "Classification run completed successfully.\n\n"
                 f"KDE pickle:\n{picked_pdf}\n\n"
+                f"Classifier source:\n{loaded_model_artifact if loaded_model_artifact is not None else benchmark_xlsx}\n\n"
                 f"Run folder:\n{run_dir}\n\n"
                 f"Final CSV:\n{final_csv}\n\n"
                 + tail,
             )
         except Exception as e:
             msg = str(e)
-            if "Could not locate a training batch" in msg:
+            if loaded_model_artifact is None and "Could not locate a training batch" in msg:
                 msg += (
                     "\n\nHint: HDFtoClassification requires a training batch named "
                     "'CD1-10' or 'CD1-CD10' in the selected KDE pickle."
                 )
-            if "Training table is empty after dropping unlabeled pairs" in msg:
+            if loaded_model_artifact is None and "Training table is empty after dropping unlabeled pairs" in msg:
                 msg += (
                     "\n\nHint: the KDE CellType/Marker names did not match training labels in CD1-10.xlsx. "
                     "Use canonical names (e.g., Classical / NonClassical / Transitional, CD1a..CD10) "
@@ -2748,6 +2807,7 @@ class GateSampleMapperApp(ttk.Frame):
             "remove_clone_default": bool(self._remove_clone_default),
             "classification_settings": self.classification_settings,
             "class_density_reference_path": self.class_density_reference_path,
+            "pretrained_classifier_path": self.pretrained_classifier_path,
         }
         return session
 
@@ -2843,6 +2903,9 @@ class GateSampleMapperApp(ttk.Frame):
         ref_path = str(data.get("class_density_reference_path") or "").strip()
         if ref_path:
             self.class_density_reference_path = ref_path
+        pretrained_path = str(data.get("pretrained_classifier_path") or "").strip()
+        if pretrained_path:
+            self.pretrained_classifier_path = pretrained_path
 
         # Restore assignments
         self.assignments.clear()
